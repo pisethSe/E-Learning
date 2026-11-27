@@ -28,6 +28,7 @@ from app.routers.resources import (
     get_cloudinary_raw_pdf_error_response,
     get_inline_file_response,
     get_local_upload_path,
+    resolve_cloudinary_delivery_url,
 )
 
 router = APIRouter(
@@ -644,12 +645,16 @@ async def view_admin_resource(resource_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Resource not found")
 
     target_url = resource.external_url or resource.file_path
-    if not target_url:
+    if not target_url and not resource.cloudinary_public_id:
         raise HTTPException(status_code=404, detail="Resource file not found")
 
     local_file_path = get_local_upload_path(resource.file_path)
     if local_file_path:
         return get_inline_file_response(resource, local_file_path)
+
+    cloudinary_url = resolve_cloudinary_delivery_url(resource, attachment=False)
+    if cloudinary_url:
+        return RedirectResponse(url=cloudinary_url, status_code=302)
 
     if (
         resource.cloudinary_resource_type == "raw" and
@@ -727,6 +732,7 @@ async def upload_resource(
         file_hash=file_hash,
         cloudinary_public_id=stored_file["cloudinary_public_id"] if stored_file else None,
         cloudinary_resource_type=stored_file["cloudinary_resource_type"] if stored_file else None,
+        cloudinary_access_mode=stored_file.get("cloudinary_access_mode") if stored_file else None,
         external_url=normalized_external_url,
         is_published=is_published,
     )
@@ -796,6 +802,7 @@ async def update_resource(
             resource.file_path,
             cloudinary_public_id=resource.cloudinary_public_id,
             cloudinary_resource_type=resource.cloudinary_resource_type,
+            cloudinary_access_mode=resource.cloudinary_access_mode,
         )
         if resource.file_type in {"image", "photo"} or normalized_file_type == "image":
             remove_resource_thumbnail(resource)
@@ -805,6 +812,7 @@ async def update_resource(
         resource.file_hash = file_hash
         resource.cloudinary_public_id = stored_file["cloudinary_public_id"]
         resource.cloudinary_resource_type = stored_file["cloudinary_resource_type"]
+        resource.cloudinary_access_mode = stored_file.get("cloudinary_access_mode")
 
     if normalized_file_type in {"audio", "document"}:
         apply_resource_thumbnail_upload(resource, image, title)
@@ -833,6 +841,7 @@ async def delete_resource(resource_id: int, db: Session = Depends(get_db)):
         resource.file_path,
         cloudinary_public_id=resource.cloudinary_public_id,
         cloudinary_resource_type=resource.cloudinary_resource_type,
+        cloudinary_access_mode=resource.cloudinary_access_mode,
     )
     remove_resource_thumbnail(resource)
     db.delete(resource)

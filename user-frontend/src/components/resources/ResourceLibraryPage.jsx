@@ -9,13 +9,19 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import {
-  LIVE_DATA_REFRESH_MS,
   downloadResourceFile,
   fetchResources,
   resolveFileUrl,
   resolveResourceDownloadUrl,
   resolveResourceUrl,
+  startLiveRefresh,
 } from "@/services/api";
+import Pagination from "@/components/Pagination";
+
+// Rendering all ~700 rows at once (each with a thumbnail) is what made the
+// library page feel slow on phones, so the list is paged like the catalogue
+// section on the home page.
+const FILES_PER_PAGE = 24;
 import {
   GRADE_OPTIONS,
   RESOURCE_CATEGORIES,
@@ -75,9 +81,9 @@ function toDisplayResource(resource, language) {
     downloadUrl: resolveResourceDownloadUrl(resource),
     openUrl: resolveResourceUrl(resource),
     thumbnailUrl: resource.thumbnail_path
-      ? resolveFileUrl(resource.thumbnail_path)
+      ? resolveFileUrl(resource.thumbnail_path, { thumbnail: true })
       : resource.file_type === "image"
-        ? resolveFileUrl(resource.file_path)
+        ? resolveFileUrl(resource.file_path, { thumbnail: true })
         : "",
     subjectLabel: getSubjectLabel(resource.subject, language),
     gradeLabel:
@@ -125,6 +131,7 @@ export default function ResourceLibraryPage({
   const [selectedSubject, setSelectedSubject] = useState("all");
   const [selectedCategory, setSelectedCategory] = useState("all");
   const [sortOrder, setSortOrder] = useState("newest");
+  const [currentPage, setCurrentPage] = useState(1);
   const [loading, setLoading] = useState(true);
   const [hasError, setHasError] = useState(false);
 
@@ -179,17 +186,15 @@ export default function ResourceLibraryPage({
 
     refreshResources(true);
 
-    const intervalId = window.setInterval(
-      () => refreshResources(false),
-      LIVE_DATA_REFRESH_MS,
-    );
-    const handleFocus = () => refreshResources(false);
-    window.addEventListener("focus", handleFocus);
+    // Poll gently, and only while the tab is actually visible.
+    const stopLiveRefresh = startLiveRefresh(() => refreshResources(false));
+    const handleVisibility = () => refreshResources(false);
+    document.addEventListener("visibilitychange", handleVisibility);
 
     return () => {
       abortController.abort();
-      window.clearInterval(intervalId);
-      window.removeEventListener("focus", handleFocus);
+      stopLiveRefresh();
+      document.removeEventListener("visibilitychange", handleVisibility);
     };
   }, [loadResources]);
 
@@ -267,12 +272,27 @@ export default function ResourceLibraryPage({
   const activeCategory =
     selectedCategory === "all" ? null : getCategoryMeta(selectedCategory);
 
+  // Clamp the page whenever the result set shrinks (new search/filter).
+  const totalPages = Math.max(
+    1,
+    Math.ceil(filteredResources.length / FILES_PER_PAGE),
+  );
+  const visibleResources = useMemo(() => {
+    const startIndex = (currentPage - 1) * FILES_PER_PAGE;
+    return filteredResources.slice(startIndex, startIndex + FILES_PER_PAGE);
+  }, [currentPage, filteredResources]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [searchQuery, selectedGrade, selectedSubject, selectedCategory, sortOrder]);
+
   const resetFilters = () => {
     setSearchQuery(initialQuery);
     setSelectedGrade("all");
     setSelectedSubject("all");
     setSelectedCategory("all");
     setSortOrder("newest");
+    setCurrentPage(1);
   };
 
   const handleDownload = (event, resource) => {
@@ -496,7 +516,7 @@ export default function ResourceLibraryPage({
 
               {!loading &&
                 !hasError &&
-                filteredResources.map((resource) => (
+                visibleResources.map((resource) => (
                   <article
                     key={resource.id}
                     className="relative cursor-pointer rounded-2xl border border-black/10 bg-white p-2.5 shadow-[0_12px_32px_rgba(15,23,42,0.05)] transition-all hover:-translate-y-0.5 hover:border-black/15 sm:p-3"
@@ -560,6 +580,14 @@ export default function ResourceLibraryPage({
                     </div>
                   </article>
                 ))}
+
+              {!loading && !hasError && filteredResources.length > FILES_PER_PAGE ? (
+                <Pagination
+                  currentPage={Math.min(currentPage, totalPages)}
+                  totalPages={totalPages}
+                  onPageChange={setCurrentPage}
+                />
+              ) : null}
             </div>
           </div>
         </section>

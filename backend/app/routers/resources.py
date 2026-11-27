@@ -1,7 +1,10 @@
+import hashlib
+from datetime import datetime
+import mimetypes
 from pathlib import Path
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from sqlalchemy.orm import Session
 
@@ -17,9 +20,44 @@ from app.catalog import (
     get_all_subjects,
     normalize_subject,
 )
-from app.services.file_service import UPLOADS_DIR
+from app.services.file_service import (
+    UPLOADS_DIR,
+    build_cloudinary_delivery_url,
+)
 
 router = APIRouter(prefix="/api/resources", tags=["resources"])
+
+# Short-lived client caching: students stay on the library page for a while and
+# the frontend re-polls it, so conditional requests keep that cheap.
+CATALOG_CACHE_CONTROL = "public, max-age=60, must-revalidate"
+
+
+def build_catalog_etag(rows, query_params) -> str:
+    """Cheap validator for a catalog page: row count + newest change + query."""
+    digest = hashlib.md5()
+    digest.update(f"{len(rows)}".encode("utf-8"))
+
+    for row in rows:
+        updated_at = getattr(row, "updated_at", None) or getattr(row, "created_at", None)
+        if isinstance(updated_at, datetime):
+            digest.update(updated_at.isoformat().encode("utf-8"))
+        else:
+            digest.update(str(getattr(row, "id", "")).encode("utf-8"))
+
+    digest.update("&".join(f"{key}={value}" for key, value in sorted(query_params.items())).encode("utf-8"))
+    return f'"{digest.hexdigest()}"'
+
+
+def apply_catalog_cache_headers(response: Response, etag: str) -> None:
+    response.headers["ETag"] = etag
+    response.headers["Cache-Control"] = CATALOG_CACHE_CONTROL
+
+
+def catalog_not_modified(etag: str) -> Response:
+    return Response(
+        status_code=304,
+        headers={"ETag": etag, "Cache-Control": CATALOG_CACHE_CONTROL},
+    )
 
 
 def get_download_filename(resource: models.Resource) -> str:
@@ -127,6 +165,8 @@ async def get_categories():
 
 @router.get("/", response_model=List[schemas.ResourceResponse])
 async def get_resources(
+    request: Request,
+    response: Response,
     grade: Optional[int] = None,
     subject: Optional[str] = None,
     file_type: Optional[str] = None,
@@ -149,7 +189,14 @@ async def get_resources(
         values = category_filter_values(category)
         query = query.filter(models.Resource.category.in_(values or [category]))
 
-    return query.order_by(models.Resource.created_at.desc()).all()
+    resources = query.order_by(models.Resource.created_at.desc()).all()
+
+    etag = build_catalog_etag(resources, request.query_params)
+    if request.headers.get("If-None-Match") == etag:
+        return catalog_not_modified(etag)
+
+    apply_catalog_cache_headers(response, etag)
+    return resources
 
 @router.get("/{resource_id}", response_model=schemas.ResourceResponse)
 async def get_resource(resource_id: int, db: Session = Depends(get_db)):
@@ -165,6 +212,26 @@ async def get_resource(resource_id: int, db: Session = Depends(get_db)):
     if not resource:
         raise HTTPException(status_code=404, detail="Resource not found")
     return resource
+
+
+def resolve_cloudinary_delivery_url(
+    resource: models.Resource,
+    *,
+    attachment: bool,
+) -> str | None:
+    """Signed delivery URL for a Cloudinary-backed resource.
+
+    Private assets (documents) get a short-lived signature; PDFs are delivered
+    through the Cloudinary download endpoint because Cloudinary blocks direct
+    CDN delivery of PDF files.
+    """
+    return build_cloudinary_delivery_url(
+        public_id=resource.cloudinary_public_id,
+        resource_type=resource.cloudinary_resource_type,
+        access_mode=resource.cloudinary_access_mode,
+        original_name=resource.original_filename,
+        attachment=attachment,
+    )
 
 
 @router.get("/{resource_id}/download")
@@ -186,7 +253,7 @@ async def download_resource(
         raise HTTPException(status_code=404, detail="Resource not found")
 
     target_url = resource.external_url or resource.file_path
-    if not target_url:
+    if not target_url and not resource.cloudinary_public_id:
         raise HTTPException(status_code=404, detail="Resource file not found")
 
     client_host = request.client.host if request.client else None
@@ -199,7 +266,7 @@ async def download_resource(
         resource_subject=resource.subject,
         resource_category=resource.category,
         resource_file_type=resource.file_type,
-        target_url=target_url,
+        target_url=target_url or resource.cloudinary_public_id or "",
         ip_address=client_host,
         user_agent=user_agent[:500] if user_agent else None,
         referrer=referrer[:500] if referrer else None,
@@ -214,6 +281,10 @@ async def download_resource(
             filename=get_download_filename(resource),
             media_type="application/octet-stream",
         )
+
+    cloudinary_url = resolve_cloudinary_delivery_url(resource, attachment=True)
+    if cloudinary_url:
+        return RedirectResponse(url=cloudinary_url, status_code=302)
 
     download_redirect_url = get_cloudinary_attachment_url(target_url) or target_url
     return RedirectResponse(url=download_redirect_url, status_code=302)
@@ -234,12 +305,16 @@ async def view_resource(resource_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Resource not found")
 
     target_url = resource.external_url or resource.file_path
-    if not target_url:
+    if not target_url and not resource.cloudinary_public_id:
         raise HTTPException(status_code=404, detail="Resource file not found")
 
     local_file_path = get_local_upload_path(resource.file_path)
     if local_file_path:
         return get_inline_file_response(resource, local_file_path)
+
+    cloudinary_url = resolve_cloudinary_delivery_url(resource, attachment=False)
+    if cloudinary_url:
+        return RedirectResponse(url=cloudinary_url, status_code=302)
 
     if (
         resource.cloudinary_resource_type == "raw" and

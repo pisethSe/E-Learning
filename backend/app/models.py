@@ -38,6 +38,7 @@ class Resource(Base):
     telegram_file_id = Column(String(200), nullable=True)
     cloudinary_public_id = Column(String(500), nullable=True)
     cloudinary_resource_type = Column(String(50), nullable=True)
+    cloudinary_access_mode = Column(String(20), nullable=True)
     thumbnail_cloudinary_public_id = Column(String(500), nullable=True)
     thumbnail_cloudinary_resource_type = Column(String(50), nullable=True)
     is_published = Column(Boolean, index=True, default=True, server_default="1", nullable=False)

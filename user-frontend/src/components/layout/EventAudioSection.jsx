@@ -8,9 +8,9 @@ import {
 } from "lucide-react";
 import LiquidAudioCard from "@/components/resources/LiquidAudioCard";
 import {
-  LIVE_DATA_REFRESH_MS,
   fetchResources,
   resolveFileUrl,
+  startLiveRefresh,
 } from "@/services/api";
 import {
   AUDIO_SUBJECT,
@@ -150,16 +150,15 @@ export default function EventAudioSection({ language = "km" }) {
 
     refreshAudioResources(true);
 
-    const intervalId = window.setInterval(
-      () => refreshAudioResources(false),
-      LIVE_DATA_REFRESH_MS,
+    const stopLiveRefresh = startLiveRefresh(() =>
+      refreshAudioResources(false),
     );
     const handleFocus = () => refreshAudioResources(false);
     window.addEventListener("focus", handleFocus);
 
     return () => {
       abortController.abort();
-      window.clearInterval(intervalId);
+      stopLiveRefresh();
       window.removeEventListener("focus", handleFocus);
     };
   }, [loadAudioResources]);

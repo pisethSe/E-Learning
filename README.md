@@ -24,7 +24,11 @@ Architecture:
 - Admin frontend: `localhost:5174`
 - Backend API: `127.0.0.1:8000`
 - Database: Neon PostgreSQL in production, `e-learning.db` SQLite for local fallback
-- File storage: Cloudinary for uploaded files, images, audio, and event video
+- File storage: Cloudinary for everything. Images, audio, and video are public
+  assets; documents (PDF/DOCX/PPTX) are uploaded as **private** assets and are
+  delivered through short-lived signed URLs generated per request. Nothing is
+  stored on the API server's local disk, because hosts like Render wipe that
+  disk on every deploy.
 - Admin auth: HTTP-only cookie session backed by FastAPI JWT and role checks
 
 Core idea:

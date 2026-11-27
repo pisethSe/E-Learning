@@ -11,8 +11,182 @@ import os
 import re
 
 import pytest
+from fastapi.testclient import TestClient
 
+from app.main import app
 from conftest import make_pdf_bytes, make_png_bytes
+
+
+# ---------------------------------------------------------------------------
+# Cloud storage: documents must never be stored on an ephemeral local disk
+# ---------------------------------------------------------------------------
+
+
+def _upload_for_storage(admin_client, filename, content_type="application/pdf"):
+    return admin_client.post(
+        "/api/admin/resources/upload",
+        data={
+            "title": "Pytest Cloud Storage",
+            "grade_level": "12",
+            "subject": "Mathematics",
+            "file_type": "document",
+            "is_published": "true",
+        },
+        files={"file": (filename, io.BytesIO(b"%PDF-1.4\ntest\n%%EOF\n"), content_type)},
+    )
+
+
+def test_documents_uploaded_as_private_cloudinary_assets(admin_client, monkeypatch):
+    """With Cloudinary configured, a document lands in cloud storage as a
+    private asset instead of the local (ephemeral) uploads folder."""
+    monkeypatch.setenv("STORAGE_BACKEND", "cloudinary")
+    created = _upload_for_storage(admin_client, "pytest-private.pdf")
+    assert created.status_code == 200, created.text
+    resource = created.json()
+
+    try:
+        assert resource["file_path"].startswith("https://res.cloudinary.com/")
+        assert "/private/" in resource["file_path"]
+        assert resource["cloudinary_access_mode"] == "private"
+        assert resource["cloudinary_resource_type"] == "raw"
+        # and no local file is written for it
+        from app.routers.resources import get_local_upload_path
+
+        assert get_local_upload_path(resource["file_path"]) is None
+    finally:
+        admin_client.delete(f"/api/admin/resources/{resource['id']}")
+
+
+def test_view_and_download_sign_cloudinary_urls(admin_client, monkeypatch):
+    """view/download redirect to short-lived signed URLs instead of dead
+    local paths."""
+    monkeypatch.setenv("STORAGE_BACKEND", "cloudinary")
+    created = _upload_for_storage(admin_client, "pytest-signed.pdf")
+    assert created.status_code == 200
+    resource = created.json()
+    resource_id = resource["id"]
+
+    try:
+        for path, expected_status in (
+            (f"/api/resources/{resource_id}/view", 302),
+            (f"/api/resources/{resource_id}/download", 302),
+        ):
+            response = admin_client.get(path, follow_redirects=False)
+            assert response.status_code == expected_status
+            location = response.headers.get("location", "")
+            # signed (api) delivery endpoint OR signed CDN url
+            assert (
+                "api.cloudinary.com" in location
+                or "s--" in location
+            ), location
+            assert "expires_at=" in location or "signature=" in location or "s--" in location
+    finally:
+        admin_client.delete(f"/api/admin/resources/{resource_id}")
+
+
+def test_public_cloudinary_assets_keep_plain_urls(admin_client, monkeypatch):
+    """Images/audio stay public (fast CDN delivery, no signing needed)."""
+    monkeypatch.setenv("STORAGE_BACKEND", "cloudinary")
+    created = admin_client.post(
+        "/api/admin/resources/upload",
+        data={
+            "title": "Pytest Public Image",
+            "grade_level": "12",
+            "subject": "Physics",
+            "file_type": "image",
+            "is_published": "true",
+        },
+        files={"file": ("pytest-public.png", make_png_bytes(), "image/png")},
+    )
+    assert created.status_code == 200
+    resource = created.json()
+    resource_id = resource["id"]
+
+    try:
+        assert resource["cloudinary_access_mode"] == "upload"
+        view = admin_client.get(f"/api/resources/{resource_id}/view", follow_redirects=False)
+        assert view.status_code == 302
+        assert "s--" not in view.headers.get("location", "")
+    finally:
+        admin_client.delete(f"/api/admin/resources/{resource_id}")
+
+
+def test_multi_image_pdf_goes_to_cloud_storage(admin_client, monkeypatch):
+    """Combined multi-image PDFs must not be written to the local disk."""
+    monkeypatch.setenv("STORAGE_BACKEND", "cloudinary")
+    created = admin_client.post(
+        "/api/admin/resources/upload",
+        data={
+            "title": "Pytest Bundle Cloud",
+            "grade_level": "12",
+            "subject": "Chemistry",
+            "file_type": "image",
+            "is_published": "true",
+        },
+        files=[
+            ("file", ("b1.png", make_png_bytes((200, 0, 0)), "image/png")),
+            ("file", ("b2.png", make_png_bytes((0, 200, 0)), "image/png")),
+        ],
+    )
+    assert created.status_code == 200, created.text
+    resource = created.json()
+    resource_id = resource["id"]
+
+    try:
+        assert resource["file_path"].startswith("https://res.cloudinary.com/")
+        assert resource["original_filename"].endswith(".pdf")
+        assert resource["cloudinary_access_mode"] == "private"
+    finally:
+        admin_client.delete(f"/api/admin/resources/{resource_id}")
+
+
+# ---------------------------------------------------------------------------
+# Payload compression
+# ---------------------------------------------------------------------------
+
+
+def test_gzip_compresses_large_responses(admin_client, client):
+    from datetime import datetime, timezone
+
+    from app.database import SessionLocal
+    from app import models
+
+    with SessionLocal() as db:
+        db.query(models.Resource).filter(
+            models.Resource.title.like("Pytest Gzip Seed%")
+        ).delete()
+        db.add_all(
+            [
+                models.Resource(
+                    title=f"Pytest Gzip Seed {index}",
+                    grade_level=12,
+                    subject="Mathematics",
+                    file_type="document",
+                    is_published=True,
+                    file_hash=f"gz-seed-{index}",
+                    file_path="https://res.cloudinary.com/example/doc.pdf",
+                )
+                for index in range(400)
+            ]
+        )
+        db.commit()
+
+    try:
+        plain = client.get("/api/resources/")
+        compressed = client.get("/api/resources/", headers={"Accept-Encoding": "gzip"})
+        assert compressed.status_code == 200
+        assert plain.status_code == 200
+        # TestClient transparently decompresses, so compare the raw body size
+        # through the middleware by checking the content-encoding header.
+        assert compressed.headers.get("content-encoding") == "gzip"
+        assert len(plain.content) == len(compressed.content)
+        assert len(plain.content) > 1024
+    finally:
+        with SessionLocal() as db:
+            db.query(models.Resource).filter(
+                models.Resource.title.like("Pytest Gzip Seed%")
+            ).delete()
+            db.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -99,12 +273,16 @@ def test_login_rejects_unknown_email(client):
 
 
 def test_me_requires_auth(client):
-    assert client.get("/api/auth/me").status_code == 401
+    # A fresh client has no session cookie, so this test stays independent of
+    # which other tests logged in first on the shared session client.
+    with TestClient(app) as anonymous:
+        assert anonymous.get("/api/auth/me").status_code == 401
 
 
 def test_admin_endpoints_require_auth(client):
-    for path in ("/api/admin/stats", "/api/admin/resources", "/api/admin/events"):
-        assert client.get(path).status_code in (401, 403), path
+    with TestClient(app) as anonymous:
+        for path in ("/api/admin/stats", "/api/admin/resources", "/api/admin/events"):
+            assert anonymous.get(path).status_code in (401, 403), path
 
 
 def test_admin_login_and_me(admin_client):
@@ -537,12 +715,12 @@ def test_cloudinary_upload_and_delete_roundtrip(admin_client, monkeypatch):
         assert deleted.status_code == 200
 
     assert admin_client.get(f"/api/resources/{resource_id}").status_code == 404
-    # Cloudinary invalidation is usually instant; allow brief propagation.
+    # Cloudinary invalidation takes a moment to propagate through the CDN.
     import time
 
     import httpx
 
-    for _ in range(4):
+    for _ in range(10):
         after_delete = httpx.get(file_path, timeout=30)
         if after_delete.status_code == 404:
             break

@@ -67,6 +67,29 @@ def main():
         asset = client.get(with_file["file_path"])
         check("Cloudinary asset publicly reachable", asset.status_code == 200, f"{asset.status_code} {with_file['file_path'][:70]}")
 
+    # 7b. documents are served through signed delivery URLs
+    documents = [item for item in resources if item.get("file_type") == "document"]
+    if documents:
+        pdf_id = next((item["id"] for item in documents if str(item.get("file_path", "")).endswith(".pdf")), None)
+        if pdf_id:
+            view = client.get(f"{BASE_URL}/api/resources/{pdf_id}/view", follow_redirects=False)
+            location = view.headers.get("location", "")
+            check("document view -> signed redirect", view.status_code == 302 and ("api.cloudinary.com" in location or "private" in location), f"{view.status_code} {location[:60]}")
+            pdf = client.get(location, follow_redirects=True)
+            check("signed document download works", pdf.status_code == 200 and len(pdf.content) > 0, f"{pdf.status_code} {len(pdf.content)} bytes")
+
+    # 7c. no resource still points at a local (ephemeral) upload path
+    stranded = [item["id"] for item in resources if str(item.get("file_path", "")).startswith("/uploads/")]
+    check("no stranded local file paths", not stranded, (f"{len(stranded)} stranded: {stranded[:5]}" if stranded else "all cloud/url"))
+
+    # 7d. gzip + ETag revalidation keep the catalog cheap
+    plain = client.get(f"{BASE_URL}/api/resources/")
+    compressed = client.get(f"{BASE_URL}/api/resources/", headers={"Accept-Encoding": "gzip"})
+    check("catalog gzip enabled", compressed.headers.get("content-encoding") == "gzip", compressed.headers.get("content-encoding") or "none")
+    etag = plain.headers.get("etag")
+    revalidated = client.get(f"{BASE_URL}/api/resources/", headers={"If-None-Match": etag or ""})
+    check("catalog supports 304 revalidation", revalidated.status_code == 304, f"{revalidated.status_code} (etag={bool(etag)})")
+
     # 8. auth is enforced
     r = client.post(f"{BASE_URL}/api/auth/login", json={"email": "intruder@test.local", "password": "nope"})
     check("wrong login -> 401", r.status_code == 401, str(r.status_code))

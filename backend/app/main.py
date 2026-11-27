@@ -3,6 +3,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import inspect, text
 
@@ -123,6 +124,7 @@ def ensure_resources_schema():
             "is_published": f"ALTER TABLE resources ADD COLUMN is_published BOOLEAN DEFAULT {boolean_default}",
             "cloudinary_public_id": "ALTER TABLE resources ADD COLUMN cloudinary_public_id VARCHAR(500)",
             "cloudinary_resource_type": "ALTER TABLE resources ADD COLUMN cloudinary_resource_type VARCHAR(50)",
+            "cloudinary_access_mode": "ALTER TABLE resources ADD COLUMN cloudinary_access_mode VARCHAR(20)",
             "thumbnail_cloudinary_public_id": "ALTER TABLE resources ADD COLUMN thumbnail_cloudinary_public_id VARCHAR(500)",
             "thumbnail_cloudinary_resource_type": "ALTER TABLE resources ADD COLUMN thumbnail_cloudinary_resource_type VARCHAR(50)",
         }
@@ -220,6 +222,10 @@ def ensure_filter_indexes():
 
 
 ensure_filter_indexes()
+
+# GZip shrinks the catalog JSON (~550 KB raw -> ~60 KB) which is the single
+# biggest win for slow library pages on mobile connections.
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 # Configure CORS for frontend access
 app.add_middleware(

@@ -7,12 +7,12 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import {
-  LIVE_DATA_REFRESH_MS,
   downloadResourceFile,
   fetchResources,
   resolveFileUrl,
   resolveResourceDownloadUrl,
   resolveResourceUrl,
+  startLiveRefresh,
 } from "@/services/api";
 import {
   GRADE_OPTIONS,
@@ -252,16 +252,13 @@ export default function CategoryResourcesSection({ language = "km" }) {
 
     refreshResources(true);
 
-    const intervalId = window.setInterval(
-      () => refreshResources(false),
-      LIVE_DATA_REFRESH_MS,
-    );
+    const stopLiveRefresh = startLiveRefresh(() => refreshResources(false));
     const handleFocus = () => refreshResources(false);
     window.addEventListener("focus", handleFocus);
 
     return () => {
       abortController.abort();
-      window.clearInterval(intervalId);
+      stopLiveRefresh();
       window.removeEventListener("focus", handleFocus);
     };
   }, [loadResources]);

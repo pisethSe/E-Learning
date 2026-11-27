@@ -56,6 +56,7 @@ class ResourceResponse(ResourceBase):
     telegram_file_id: Optional[str] = None
     cloudinary_public_id: Optional[str] = None
     cloudinary_resource_type: Optional[str] = None
+    cloudinary_access_mode: Optional[str] = None
     thumbnail_cloudinary_public_id: Optional[str] = None
     thumbnail_cloudinary_resource_type: Optional[str] = None
     created_at: datetime

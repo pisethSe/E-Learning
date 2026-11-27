@@ -5,6 +5,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -26,6 +27,14 @@ THUMBNAILS_DIR = UPLOADS_DIR / "thumbnails"
 CLOUDINARY_DEFAULT_FOLDER = "e-learning-grade-a"
 CLOUDINARY_LARGE_UPLOAD_THRESHOLD = 95 * 1024 * 1024
 CLOUDINARY_LARGE_UPLOAD_CHUNK_SIZE = 20 * 1024 * 1024
+CLOUDINARY_DELIVERY_URL_EXPIRE_SECONDS = 900
+# Documents (PDFs, docs, sheets, slides) are uploaded as private Cloudinary
+# assets: signed URLs are generated per request, so the files are never
+# exposed without a signature. Cloudinary also blocks direct CDN delivery of
+# PDF/ZIP files for public assets, which is why every document must be private.
+CLOUDINARY_DOCUMENTS_ACCESS_MODE = (
+    os.getenv("CLOUDINARY_DOCUMENTS_ACCESS_MODE", "private").strip().lower() or "private"
+)
 
 
 def ensure_storage_dirs():
@@ -59,14 +68,179 @@ def should_store_locally_when_cloudinary(
     file_type_hint: Optional[str] = None,
     content_type: Optional[str] = None,
 ) -> bool:
-    hint = (file_type_hint or "").strip().lower()
-    normalized_content_type = (content_type or "").lower()
-    extension = Path(filename or "").suffix.lower()
+    """Local-only storage fallback.
 
-    if hint in {"document", "file", "pdf"}:
-        return True
+    Kept for backwards compatibility. Documents used to be forced onto the
+    local disk even with Cloudinary configured, which silently lost every file
+    on hosts with ephemeral filesystems (for example Render). Cloudinary now
+    stores everything, so this only returns True when Cloudinary is disabled.
+    """
+    return not using_cloudinary_storage()
 
-    return normalized_content_type == "application/pdf" or extension == ".pdf"
+
+def get_cloudinary_access_mode(
+    *,
+    filename: Optional[str] = None,
+    file_type_hint: Optional[str] = None,
+    content_type: Optional[str] = None,
+) -> str:
+    """Private for anything that must not be publicly readable (documents)."""
+    resource_type = get_cloudinary_resource_type(
+        filename=filename,
+        content_type=content_type,
+        file_type_hint=file_type_hint,
+    )
+
+    if resource_type == "raw":
+        return CLOUDINARY_DOCUMENTS_ACCESS_MODE
+
+    return "upload"
+
+
+def download_cloudinary_original(
+    *,
+    public_id: Optional[str],
+    resource_type: Optional[str] = "raw",
+    access_mode: Optional[str] = "upload",
+) -> Optional[Path]:
+    """Download a stored Cloudinary asset back to disk (migration recovery).
+
+    Public PDF assets cannot be fetched from the CDN (Cloudinary blocks it), so
+    recovery goes through the Admin API download endpoint with basic auth.
+    """
+    if not public_id:
+        return None
+
+    delivery_url: Optional[str] = None
+    auth_header: Optional[str] = None
+    normalized_access_mode = (access_mode or "upload").strip().lower()
+
+    if normalized_access_mode != "public" and normalized_access_mode != "upload":
+        delivery_url = build_cloudinary_delivery_url(
+            public_id=public_id,
+            resource_type=resource_type,
+            access_mode=access_mode,
+            original_name=public_id,
+            expires_in_seconds=300,
+        )
+    else:
+        # Public raw/PDF asset: use the Admin API download endpoint.
+        cloud_name = os.getenv("CLOUDINARY_CLOUD_NAME", "").strip()
+        api_key = os.getenv("CLOUDINARY_API_KEY", "").strip()
+        api_secret = os.getenv("CLOUDINARY_API_SECRET", "").strip()
+        if not (cloud_name and api_key and api_secret) or not cloud_name:
+            return None
+
+        from base64 import b64encode
+        from urllib.parse import quote as url_quote
+
+        auth_header = "Basic " + b64encode(
+            f"{api_key}:{api_secret}".encode("utf-8")
+        ).decode("utf-8")
+        delivery_url = (
+            f"https://api.cloudinary.com/v1_1/{cloud_name}/"
+            f"{(resource_type or 'raw').strip().lower()}/download?"
+            f"public_id={url_quote(str(public_id), safe='')}&type=upload"
+        )
+
+    if not delivery_url:
+        return None
+
+    recovery_dir = RESOURCE_UPLOADS_DIR / "recovery"
+    recovery_dir.mkdir(parents=True, exist_ok=True)
+    target_path = recovery_dir / sanitize_filename(Path(public_id).name)
+
+    try:
+        import httpx
+    except ImportError:  # pragma: no cover
+        return None
+
+    try:
+        headers = {"Authorization": auth_header} if auth_header else {}
+        with httpx.stream(
+            "GET", delivery_url, timeout=120, follow_redirects=True, headers=headers
+        ) as response:
+            if response.status_code != 200:
+                return None
+            with target_path.open("wb") as buffer:
+                for chunk in response.iter_bytes():
+                    buffer.write(chunk)
+    except Exception:
+        if target_path.exists():
+            target_path.unlink()
+        return None
+
+    return target_path if target_path.is_file() and target_path.stat().st_size else None
+
+
+def is_pdf_path(value: Optional[str]) -> bool:
+    return Path(value or "").suffix.lower() == ".pdf"
+
+
+def build_cloudinary_delivery_url(
+    *,
+    public_id: Optional[str],
+    resource_type: Optional[str] = "raw",
+    access_mode: Optional[str] = "upload",
+    original_name: Optional[str] = None,
+    expires_in_seconds: int = CLOUDINARY_DELIVERY_URL_EXPIRE_SECONDS,
+    attachment: bool = False,
+) -> Optional[str]:
+    """Signed, short-lived delivery URL for a stored Cloudinary asset.
+
+    Public assets (images/audio/video) are served straight from the Cloudinary
+    CDN. Private assets (documents) get a signed URL; PDFs use the Cloudinary
+    download endpoint because direct CDN delivery of PDF files is blocked by
+    Cloudinary for everyone.
+    """
+    if not public_id:
+        return None
+
+    configure_cloudinary()
+
+    import cloudinary.uploader  # noqa: F401  (ensures cloudinary config is applied)
+    from cloudinary import utils
+
+    normalized_resource_type = (resource_type or "raw").strip().lower()
+    normalized_access_mode = (access_mode or "upload").strip().lower()
+    secure = {"secure": True}
+
+    if normalized_access_mode != "private":
+        url, _ = utils.cloudinary_url(public_id, resource_type=normalized_resource_type, **secure)
+        return url if isinstance(url, str) else url[0]
+
+    expires_at = int(time.time()) + expires_in_seconds
+
+    if not is_pdf_path(original_name or public_id):
+        url_options = {
+            "resource_type": normalized_resource_type,
+            "type": "private",
+            "sign_url": True,
+            **secure,
+        }
+        if attachment:
+            # Cloudinary appends the real extension itself: "fl_attachment:name"
+            # must NOT include the file extension, otherwise it returns 400.
+            # The flags must also be part of the signed transformation string.
+            attachment_name = sanitize_filename(
+                Path(original_name or Path(public_id).name).stem
+            )
+            if attachment_name:
+                url_options["flags"] = f"attachment:{attachment_name}"
+
+        url, _ = utils.cloudinary_url(public_id, **url_options)
+        return str(url)
+
+    format_name = Path(original_name or "").suffix.lstrip(".") or (
+        Path(public_id).suffix.lstrip(".") or "pdf"
+    )
+    return utils.private_download_url(
+        public_id,
+        format_name or "pdf",
+        resource_type=normalized_resource_type,
+        expires_at=expires_at,
+        attachment=True if attachment else False,
+    )
 
 
 def sanitize_filename(filename: str) -> str:
@@ -183,13 +357,55 @@ def store_image_uploads_as_pdf(
     )
 
     thumbnail_name = f"{Path(unique_name).stem}-thumb.jpg"
-    thumbnail_public_path = save_thumbnail_image(first_image, thumbnail_name)
+    local_thumbnail_path = save_thumbnail_image(first_image, thumbnail_name)
+
+    cloudinary_result = None
+    thumbnail_file_path = THUMBNAILS_DIR / thumbnail_name if local_thumbnail_path else None
+    if using_cloudinary_storage():
+        cloudinary_result = upload_path_to_cloudinary(
+            local_file_path=local_file_path,
+            original_name=f"{safe_stem}.pdf",
+            destination_dir=destination_dir,
+            file_type_hint="document",
+            content_type="application/pdf",
+        )
+
+        # Keep the first-page preview by uploading the generated thumbnail as a
+        # small public image asset. save_thumbnail_image() returns a public URL
+        # path, so the real file lives at THUMBNAILS_DIR / thumbnail_name.
+        thumbnail_url = None
+        thumbnail_public_id = None
+        if thumbnail_file_path and thumbnail_file_path.is_file():
+            thumbnail_upload = upload_path_to_cloudinary(
+                local_file_path=thumbnail_file_path,
+                original_name=f"{safe_stem}-preview.jpg",
+                destination_dir=THUMBNAILS_DIR,
+                file_type_hint="image",
+                content_type="image/jpeg",
+            )
+            thumbnail_url = thumbnail_upload.get("file_path")
+            thumbnail_public_id = thumbnail_upload.get("cloudinary_public_id")
+
+        # The PDF now lives in cloud storage: these local files were only
+        # scaffolding for the upload and must not linger on ephemeral disks.
+        for temporary_file in (local_file_path, thumbnail_file_path):
+            if temporary_file and temporary_file.exists():
+                temporary_file.unlink()
+
+        return {
+            **cloudinary_result,
+            "thumbnail_path": thumbnail_url,
+            "thumbnail_cloudinary_public_id": thumbnail_public_id,
+            "thumbnail_cloudinary_resource_type": "image" if thumbnail_public_id else None,
+        }
+
     return {
         "file_path": build_public_path(UPLOADS_DIR, local_file_path),
-        "thumbnail_path": thumbnail_public_path,
+        "thumbnail_path": local_thumbnail_path,
         "original_filename": f"{safe_stem}.pdf",
         "cloudinary_public_id": None,
         "cloudinary_resource_type": None,
+        "cloudinary_access_mode": None,
     }
 
 
@@ -265,6 +481,7 @@ def upload_path_to_cloudinary(
     destination_dir: Path,
     file_type_hint: Optional[str] = None,
     content_type: Optional[str] = None,
+    access_mode: Optional[str] = None,
 ):
     configure_cloudinary()
 
@@ -275,6 +492,12 @@ def upload_path_to_cloudinary(
         content_type=content_type,
         file_type_hint=file_type_hint,
     )
+    if access_mode is None:
+        access_mode = get_cloudinary_access_mode(
+            filename=original_name,
+            file_type_hint=file_type_hint,
+            content_type=content_type,
+        )
 
     if (
         resource_type == "video"
@@ -289,6 +512,7 @@ def upload_path_to_cloudinary(
         "use_filename": True,
         "unique_filename": True,
         "overwrite": False,
+        "type": access_mode,
     }
 
     try:
@@ -320,6 +544,7 @@ def upload_path_to_cloudinary(
         "original_filename": original_name,
         "cloudinary_public_id": upload_result.get("public_id"),
         "cloudinary_resource_type": cloudinary_resource_type,
+        "cloudinary_access_mode": (upload_result.get("type") or access_mode),
     }
 
 
@@ -382,11 +607,10 @@ def store_upload_file(
 
     content_type = getattr(upload_file, "content_type", None)
 
-    if using_cloudinary_storage() and not should_store_locally_when_cloudinary(
-        filename=original_name,
-        file_type_hint=file_type_hint,
-        content_type=content_type,
-    ):
+    # Everything (documents included) goes to cloud storage when it is
+    # configured: local disks on hosts like Render are ephemeral and lose the
+    # files on every deploy.
+    if using_cloudinary_storage():
         with tempfile.TemporaryDirectory() as temp_dir:
             local_file_path = Path(temp_dir) / unique_name
             with local_file_path.open("wb") as buffer:
@@ -433,6 +657,7 @@ def remove_cloudinary_file(
     *,
     public_id: Optional[str],
     resource_type: Optional[str],
+    access_mode: Optional[str] = None,
 ):
     if not public_id:
         return
@@ -441,10 +666,16 @@ def remove_cloudinary_file(
 
     import cloudinary.uploader
 
+    destroy_options = {
+        "invalidate": True,
+    }
+    if access_mode and access_mode.strip().lower() == "private":
+        destroy_options["type"] = "private"
+
     cloudinary.uploader.destroy(
         public_id,
         resource_type=resource_type or "image",
-        invalidate=True,
+        **destroy_options,
     )
 
 
@@ -453,11 +684,13 @@ def remove_stored_file(
     *,
     cloudinary_public_id: Optional[str] = None,
     cloudinary_resource_type: Optional[str] = None,
+    cloudinary_access_mode: Optional[str] = None,
 ):
     if cloudinary_public_id:
         remove_cloudinary_file(
             public_id=cloudinary_public_id,
             resource_type=cloudinary_resource_type,
+            access_mode=cloudinary_access_mode,
         )
         return
 

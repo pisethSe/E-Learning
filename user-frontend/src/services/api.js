@@ -1,5 +1,9 @@
 const DEFAULT_API_BASE_URL = "http://127.0.0.1:8000";
-export const LIVE_DATA_REFRESH_MS = 15000;
+// Re-fetching the whole catalog every 15s cost ~550 KB per tab per poll and
+// re-rendered hundreds of cards. 3 minutes is plenty for a study library, and
+// polling now pauses while the tab is hidden.
+export const LIVE_DATA_REFRESH_MS = 180000;
+const THUMBNAIL_TRANSFORM = "f_auto,q_auto,w_160,h_160,c_fill";
 
 export const API_BASE_URL = (
   import.meta.env.VITE_API_BASE_URL || DEFAULT_API_BASE_URL
@@ -47,19 +51,29 @@ export async function fetchResources(params = {}, options = {}) {
 
   const response = await fetch(url, {
     signal: options.signal,
-    cache: "no-store",
+    // "no-cache" lets the browser revalidate with an ETag so a re-poll costs a
+    // few hundred bytes instead of the full catalog again.
+    cache: "no-cache",
   });
 
   return parseJsonResponse(response, "resources");
 }
 
-export function resolveFileUrl(filePath) {
+function applyCloudinaryThumbnailTransform(fileUrl) {
+  if (!fileUrl || !fileUrl.includes("res.cloudinary.com") || !fileUrl.includes("/upload/")) {
+    return fileUrl;
+  }
+
+  return fileUrl.replace("/upload/", `/upload/${THUMBNAIL_TRANSFORM}/`, 1);
+}
+
+export function resolveFileUrl(filePath, { thumbnail = false } = {}) {
   if (!filePath) {
     return "";
   }
 
   if (/^https?:\/\//i.test(filePath)) {
-    return filePath;
+    return thumbnail ? applyCloudinaryThumbnailTransform(filePath) : filePath;
   }
 
   const normalizedPath = filePath.startsWith("/") ? filePath : `/${filePath}`;
@@ -90,6 +104,32 @@ function getResourceDownloadName(resource = {}) {
   const fallbackName = resource.file_type === "image" ? "image" : "resource";
   const rawName = resource.original_filename || resource.title || fallbackName;
   return String(rawName).replace(/[\\/:*?"<>|]+/g, "-").trim() || fallbackName;
+}
+
+/**
+ * Runs `refresh` on an interval, but skips ticks while the tab is hidden.
+ * Keeps a page with several live sections from hammering the API in the
+ * background (which also drains the user's phone battery and data plan).
+ */
+export function startLiveRefresh(refresh) {
+  const run = () => {
+    if (typeof document === "undefined" || document.visibilityState !== "hidden") {
+      refresh();
+      return;
+    }
+
+    // Refresh as soon as the tab becomes visible again.
+    window.addEventListener("visibilitychange", handleVisibility, { once: true });
+
+    function handleVisibility() {
+      if (document.visibilityState !== "hidden") {
+        refresh();
+      }
+    }
+  };
+
+  const intervalId = window.setInterval(run, LIVE_DATA_REFRESH_MS);
+  return () => window.clearInterval(intervalId);
 }
 
 function triggerBrowserDownload(url, filename) {
