@@ -29,6 +29,8 @@ from app.routers.resources import (
     get_inline_file_response,
     get_local_upload_path,
     resolve_cloudinary_delivery_url,
+    chunked_file_response,
+    get_resource_part_infos,
 )
 
 router = APIRouter(
@@ -391,6 +393,42 @@ def remove_resource_thumbnail(resource: models.Resource):
     resource.thumbnail_cloudinary_resource_type = None
 
 
+def save_resource_parts(db: Session, resource: models.Resource, stored_file: dict):
+    """Persist the ordered parts of an oversized (chunked) upload."""
+    parts = stored_file.get("parts") if stored_file else None
+    if not parts and not resource.id:
+        return
+
+    if parts:
+        for part in parts:
+            db.add(
+                models.ResourceChunk(
+                    resource_id=resource.id,
+                    part_index=part["part_index"],
+                    cloudinary_public_id=part["cloudinary_public_id"],
+                    byte_size=part["byte_size"],
+                )
+            )
+
+
+def remove_resource_parts(db: Session, resource: models.Resource):
+    """Delete every stored part of a chunked resource."""
+    parts = (
+        db.query(models.ResourceChunk)
+        .filter(models.ResourceChunk.resource_id == resource.id)
+        .order_by(models.ResourceChunk.part_index.asc())
+        .all()
+    )
+    for part in parts:
+        remove_stored_file(
+            None,
+            cloudinary_public_id=part.cloudinary_public_id,
+            cloudinary_resource_type="raw",
+            cloudinary_access_mode="private",
+        )
+        db.delete(part)
+
+
 def apply_resource_thumbnail_upload(resource: models.Resource, image: UploadFile | None, title: str):
     if image is None:
         return
@@ -656,6 +694,11 @@ async def view_admin_resource(resource_id: int, db: Session = Depends(get_db)):
     if cloudinary_url:
         return RedirectResponse(url=cloudinary_url, status_code=302)
 
+    if not resource.cloudinary_public_id and not resource.external_url:
+        chunked = get_resource_part_infos(db, resource.id)
+        if chunked:
+            return chunked_file_response(db, resource, request, attachment=False)
+
     if (
         resource.cloudinary_resource_type == "raw" and
         os.path.splitext(resource.file_path or "")[1].lower() == ".pdf"
@@ -743,6 +786,12 @@ async def upload_resource(
     db.add(db_resource)
     db.commit()
     db.refresh(db_resource)
+
+    if stored_file and stored_file.get("is_chunked"):
+        save_resource_parts(db, db_resource, stored_file)
+        db.commit()
+        db.refresh(db_resource)
+
     return db_resource
 
 
@@ -797,6 +846,10 @@ async def update_resource(
         file_type=normalized_file_type,
     )
 
+    # A new chunked upload replaces the previous parts.
+    if stored_file:
+        remove_resource_parts(db, resource)
+
     if stored_file:
         remove_stored_file(
             resource.file_path,
@@ -816,6 +869,9 @@ async def update_resource(
 
     if normalized_file_type in {"audio", "document"}:
         apply_resource_thumbnail_upload(resource, image, title)
+
+    if stored_file and stored_file.get("is_chunked"):
+        save_resource_parts(db, resource, stored_file)
 
     resource.title = title
     resource.description = description
@@ -837,6 +893,7 @@ async def delete_resource(resource_id: int, db: Session = Depends(get_db)):
     if not resource:
         raise HTTPException(status_code=404, detail="Resource not found")
 
+    remove_resource_parts(db, resource)
     remove_stored_file(
         resource.file_path,
         cloudinary_public_id=resource.cloudinary_public_id,

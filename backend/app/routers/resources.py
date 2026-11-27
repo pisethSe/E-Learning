@@ -1,11 +1,12 @@
 import hashlib
-from datetime import datetime
 import mimetypes
+import re
+from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -23,7 +24,10 @@ from app.catalog import (
 from app.services.file_service import (
     UPLOADS_DIR,
     build_cloudinary_delivery_url,
+    stream_cloudinary_chunk,
 )
+
+STREAM_CHUNK_SIZE = 256 * 1024
 
 router = APIRouter(prefix="/api/resources", tags=["resources"])
 
@@ -214,6 +218,133 @@ async def get_resource(resource_id: int, db: Session = Depends(get_db)):
     return resource
 
 
+def assemble_chunked_file(
+    parts: list[dict],
+    *,
+    start_byte: int = 0,
+    end_byte: int | None = None,
+):
+    """Yield the file's bytes in order, optionally only [start_byte, end_byte]."""
+    bytes_emitted = 0
+
+    for index, part in enumerate(parts):
+        if part.get("job"):  # pragma: no cover - defensive
+            continue
+
+        part_start = bytes_emitted
+        part_end = part_start + part["byte_size"]
+        bytes_emitted = part_end
+
+        if end_byte is not None and part_start > end_byte:
+            return
+        if end_byte is not None and start_byte >= part_end:
+            continue
+
+        payload = stream_cloudinary_chunk(part["cloudinary_public_id"])
+
+        if not payload:
+            # Empty result means the part is gone; stop early rather than
+            # silently serving a truncated file.
+            if index == len(parts) - 1:
+                return
+            continue
+
+        local_start = max(0, start_byte - part_start)
+        # Range end is inclusive, so add one before slicing.
+        local_end = len(payload) if end_byte is None else min(
+            len(payload), end_byte - part_start + 1
+        )
+
+        for offset in range(local_start, local_end, STREAM_CHUNK_SIZE):
+            yield payload[offset : min(local_end, offset + STREAM_CHUNK_SIZE)]
+
+
+def chunked_file_response(
+    db: Session,
+    resource: models.Resource,
+    request: Request,
+    *,
+    attachment: bool,
+):
+    """Stream a file that Cloudinary stored as several ordered parts."""
+    parts = get_resource_part_infos(db, resource.id)
+    if not parts:
+        raise HTTPException(status_code=404, detail="Resource file not found")
+
+    total_size = sum(part["byte_size"] for part in parts)
+    filename = get_download_filename(resource)
+    disposition_type = "attachment" if attachment else "inline"
+
+    range_header = request.headers.get("range") or request.headers.get("Range")
+    status_code = 200
+    start_byte = 0
+    end_byte = total_size - 1
+
+    if range_header:
+        match = re.match(r"bytes=(\d*)-(\d*)", range_header.strip())
+        if match:
+            start_text, end_text = match.group(1), match.group(2)
+            try:
+                if start_text == "" and end_text == "":
+                    raise ValueError("empty range")
+                if start_text == "":
+                    suffix_length = int(end_text)
+                    start_byte = max(0, total_size - suffix_length)
+                    end_byte = total_size - 1
+                else:
+                    start_byte = int(start_text)
+                    end_byte = int(end_text) if end_text else total_size - 1
+            except ValueError:
+                start_byte = 0
+                end_byte = total_size - 1
+
+        if 0 <= start_byte <= end_byte < total_size:
+            status_code = 206
+        else:
+            return Response(
+                status_code=416,
+                headers={"Content-Range": f"bytes */{total_size}"},
+            )
+    else:
+        end_byte = total_size - 1
+
+    headers = {
+        "Content-Disposition": f"{disposition_type}; filename=\"{filename}\"",
+        "Accept-Ranges": "bytes",
+        "Content-Type": mimetypes.guess_type(filename)[0] or "application/octet-stream",
+        # Skip the GZip middleware for file bodies: PDFs/books are already
+        # compressed, and re-compressing them wastes API CPU.
+        "Content-Encoding": "identity",
+    }
+
+    if status_code == 206:
+        headers["Content-Range"] = f"bytes {start_byte}-{end_byte}/{total_size}"
+        headers["Content-Length"] = str(end_byte - start_byte + 1)
+    else:
+        headers["Content-Length"] = str(total_size)
+
+    return StreamingResponse(
+        assemble_chunked_file(parts, start_byte=start_byte, end_byte=end_byte),
+        status_code=status_code,
+        headers=headers,
+        media_type=None,
+    )
+
+
+def get_resource_part_infos(db: Session, resource_id: int) -> list[dict]:
+    """Ordered parts of a chunked resource, or [] when it is not chunked."""
+    return [
+        {
+            "cloudinary_public_id": part.cloudinary_public_id,
+            "byte_size": part.byte_size,
+        }
+        for part in db.query(models.ResourceChunk)
+        .filter(models.ResourceChunk.resource_id == resource_id)
+        .order_by(models.ResourceChunk.part_index.asc())
+        .all()
+    ]
+
+
 def resolve_cloudinary_delivery_url(
     resource: models.Resource,
     *,
@@ -252,8 +383,9 @@ async def download_resource(
     if not resource:
         raise HTTPException(status_code=404, detail="Resource not found")
 
+    resource_parts = get_resource_part_infos(db, resource.id)
     target_url = resource.external_url or resource.file_path
-    if not target_url and not resource.cloudinary_public_id:
+    if not target_url and not resource.cloudinary_public_id and not resource_parts:
         raise HTTPException(status_code=404, detail="Resource file not found")
 
     client_host = request.client.host if request.client else None
@@ -286,12 +418,17 @@ async def download_resource(
     if cloudinary_url:
         return RedirectResponse(url=cloudinary_url, status_code=302)
 
+    if not resource.cloudinary_public_id and not resource.external_url:
+        # Oversized files live as ordered parts in cloud storage.
+        if resource_parts:
+            return chunked_file_response(db, resource, request, attachment=True)
+
     download_redirect_url = get_cloudinary_attachment_url(target_url) or target_url
     return RedirectResponse(url=download_redirect_url, status_code=302)
 
 
 @router.get("/{resource_id}/view")
-async def view_resource(resource_id: int, db: Session = Depends(get_db)):
+async def view_resource(resource_id: int, request: Request, db: Session = Depends(get_db)):
     """Open a resource in the browser when the backing storage supports inline viewing."""
     resource = (
         db.query(models.Resource)
@@ -304,8 +441,9 @@ async def view_resource(resource_id: int, db: Session = Depends(get_db)):
     if not resource:
         raise HTTPException(status_code=404, detail="Resource not found")
 
+    resource_parts = get_resource_part_infos(db, resource.id)
     target_url = resource.external_url or resource.file_path
-    if not target_url and not resource.cloudinary_public_id:
+    if not target_url and not resource.cloudinary_public_id and not resource_parts:
         raise HTTPException(status_code=404, detail="Resource file not found")
 
     local_file_path = get_local_upload_path(resource.file_path)
@@ -315,6 +453,10 @@ async def view_resource(resource_id: int, db: Session = Depends(get_db)):
     cloudinary_url = resolve_cloudinary_delivery_url(resource, attachment=False)
     if cloudinary_url:
         return RedirectResponse(url=cloudinary_url, status_code=302)
+
+    if not resource.cloudinary_public_id and not resource.external_url:
+        if resource_parts:
+            return chunked_file_response(db, resource, request, attachment=False)
 
     if (
         resource.cloudinary_resource_type == "raw" and

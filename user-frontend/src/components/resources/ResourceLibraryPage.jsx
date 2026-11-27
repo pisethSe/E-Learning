@@ -188,13 +188,10 @@ export default function ResourceLibraryPage({
 
     // Poll gently, and only while the tab is actually visible.
     const stopLiveRefresh = startLiveRefresh(() => refreshResources(false));
-    const handleVisibility = () => refreshResources(false);
-    document.addEventListener("visibilitychange", handleVisibility);
 
     return () => {
       abortController.abort();
       stopLiveRefresh();
-      document.removeEventListener("visibilitychange", handleVisibility);
     };
   }, [loadResources]);
 

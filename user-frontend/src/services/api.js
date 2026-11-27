@@ -112,24 +112,33 @@ function getResourceDownloadName(resource = {}) {
  * background (which also drains the user's phone battery and data plan).
  */
 export function startLiveRefresh(refresh) {
+  let pendingRefresh = false;
+
+  const handleVisibility = () => {
+    if (document.visibilityState !== "hidden" && pendingRefresh) {
+      pendingRefresh = false;
+      refresh();
+    }
+  };
+
   const run = () => {
     if (typeof document === "undefined" || document.visibilityState !== "hidden") {
       refresh();
       return;
     }
 
-    // Refresh as soon as the tab becomes visible again.
-    window.addEventListener("visibilitychange", handleVisibility, { once: true });
-
-    function handleVisibility() {
-      if (document.visibilityState !== "hidden") {
-        refresh();
-      }
-    }
+    // Remember that a tick was missed, and refresh as soon as the tab is
+    // visible again instead of refetching in the background.
+    pendingRefresh = true;
   };
 
+  document.addEventListener("visibilitychange", handleVisibility);
   const intervalId = window.setInterval(run, LIVE_DATA_REFRESH_MS);
-  return () => window.clearInterval(intervalId);
+
+  return () => {
+    window.clearInterval(intervalId);
+    document.removeEventListener("visibilitychange", handleVisibility);
+  };
 }
 
 function triggerBrowserDownload(url, filename) {

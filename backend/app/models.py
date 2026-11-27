@@ -46,6 +46,26 @@ class Resource(Base):
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
 
+class ResourceChunk(Base):
+    """Oversized raw files are stored as ordered Cloudinary parts.
+
+    Cloudinary rejects any single raw asset larger than 10 MB, so study books
+    bigger than that are split into 10 MB parts (lossless byte split) and
+    reassembled on download.
+    """
+
+    __tablename__ = "resource_chunks"
+
+    id = Column(Integer, primary_key=True, index=True)
+    resource_id = Column(
+        Integer, ForeignKey("resources.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    part_index = Column(Integer, nullable=False)
+    cloudinary_public_id = Column(String(500), nullable=False)
+    byte_size = Column(Integer, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
 class ResourceDownload(Base):
     __tablename__ = "resource_downloads"
 

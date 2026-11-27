@@ -26,9 +26,13 @@ Architecture:
 - Database: Neon PostgreSQL in production, `e-learning.db` SQLite for local fallback
 - File storage: Cloudinary for everything. Images, audio, and video are public
   assets; documents (PDF/DOCX/PPTX) are uploaded as **private** assets and are
-  delivered through short-lived signed URLs generated per request. Nothing is
-  stored on the API server's local disk, because hosts like Render wipe that
-  disk on every deploy.
+  delivered through short-lived signed URLs generated per request. PDFs are
+  served through Cloudinary's download endpoint because their CDN refuses
+  public PDF delivery. Books larger than Cloudinary's 10 MB raw limit are split
+  into 9 MB parts (`resource_chunks`) and reassembled on download with proper
+  HTTP Range support, so PDFs still open page-by-page in a browser.
+  Nothing is stored on the API server's local disk, because hosts like Render
+  wipe that disk on every deploy.
 - Admin auth: HTTP-only cookie session backed by FastAPI JWT and role checks
 
 Core idea:

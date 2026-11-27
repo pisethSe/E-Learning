@@ -6,6 +6,7 @@ with one explicit end-to-end Cloudinary round-trip test that mirrors
 the production storage path.
 """
 
+import hashlib
 import io
 import os
 import re
@@ -13,7 +14,9 @@ import re
 import pytest
 from fastapi.testclient import TestClient
 
+from app import models
 from app.main import app
+from app.services.file_service import UPLOADS_DIR
 from conftest import make_pdf_bytes, make_png_bytes
 
 
@@ -138,6 +141,76 @@ def test_multi_image_pdf_goes_to_cloud_storage(admin_client, monkeypatch):
         assert resource["cloudinary_access_mode"] == "private"
     finally:
         admin_client.delete(f"/api/admin/resources/{resource_id}")
+
+
+# ---------------------------------------------------------------------------
+# Oversized files: stored as ordered Cloudinary parts and reassembled
+# ---------------------------------------------------------------------------
+
+
+def test_oversized_file_is_stored_as_parts(admin_client, monkeypatch):
+    """Cloudinary rejects raw files over 10 MB, so bigger documents must be
+    split into parts and streamed back byte-for-byte."""
+    monkeypatch.setenv("STORAGE_BACKEND", "cloudinary")
+
+    source = UPLOADS_DIR / "resources" / "pytest-oversized-source.pdf"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    payload = (b"%PDF-1.4\n" + os.urandom(1024) * 4096) * 12  # ~12 MB
+    source.write_bytes(payload)
+
+    created = None
+    try:
+        with source.open("rb") as handle:
+            created = admin_client.post(
+                "/api/admin/resources/upload",
+                data={
+                    "title": "Pytest Oversized Book",
+                    "grade_level": "12",
+                    "subject": "Mathematics",
+                    "file_type": "document",
+                    "is_published": "true",
+                },
+                files={"file": ("pytest-oversized.pdf", handle, "application/pdf")},
+            )
+        assert created.status_code == 200, created.text
+        resource = created.json()
+        resource_id = resource["id"]
+        assert resource["cloudinary_public_id"] is None
+
+        from app.database import SessionLocal
+
+        with SessionLocal() as db:
+            parts = (
+                db.query(models.ResourceChunk)
+                .filter(models.ResourceChunk.resource_id == resource_id)
+                .order_by(models.ResourceChunk.part_index.asc())
+                .all()
+            )
+            assert len(parts) >= 2
+            assert sum(part.byte_size for part in parts) == len(payload)
+
+        # full download must be identical to the original
+        downloaded = admin_client.get(f"/api/resources/{resource_id}/download")
+        assert downloaded.status_code == 200
+        assert len(downloaded.content) == len(payload)
+        assert hashlib.sha256(downloaded.content).digest() == hashlib.sha256(payload).digest()
+
+        # ranged request (PDF viewers need this) across a part boundary
+        start = parts[0].byte_size - 5
+        ranged = admin_client.get(
+            f"/api/resources/{resource_id}/view",
+            headers={"Range": f"bytes={start}-{start + 9}"},
+        )
+        assert ranged.status_code == 206
+        assert ranged.content == payload[start : start + 10]
+        assert ranged.headers["content-range"] == f"bytes {start}-{start + 9}/{len(payload)}"
+
+        assert admin_client.delete(f"/api/admin/resources/{resource_id}").status_code == 200
+        created = None
+    finally:
+        if created is not None:
+            admin_client.delete(f"/api/admin/resources/{created.json()['id']}")
+        source.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------

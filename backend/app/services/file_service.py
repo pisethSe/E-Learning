@@ -28,6 +28,11 @@ CLOUDINARY_DEFAULT_FOLDER = "e-learning-grade-a"
 CLOUDINARY_LARGE_UPLOAD_THRESHOLD = 95 * 1024 * 1024
 CLOUDINARY_LARGE_UPLOAD_CHUNK_SIZE = 20 * 1024 * 1024
 CLOUDINARY_DELIVERY_URL_EXPIRE_SECONDS = 900
+# Cloudinary refuses raw (non-media) files above 10 MB, so anything bigger is
+# split into parts and reassembled on download.
+CLOUDINARY_RAW_MAX_FILE_SIZE = 10 * 1024 * 1024
+CLOUDINARY_RAW_PART_SIZE = 9 * 1024 * 1024
+CLOUDINARY_CHUNK_DOWNLOAD_TIMEOUT = 300
 # Documents (PDFs, docs, sheets, slides) are uploaded as private Cloudinary
 # assets: signed URLs are generated per request, so the files are never
 # exposed without a signature. Cloudinary also blocks direct CDN delivery of
@@ -76,6 +81,97 @@ def should_store_locally_when_cloudinary(
     stores everything, so this only returns True when Cloudinary is disabled.
     """
     return not using_cloudinary_storage()
+
+
+def split_file_into_parts(local_file_path: Path, part_size: int = CLOUDINARY_RAW_PART_SIZE):
+    """Yield (index, path, size) for a lossless byte split of a file."""
+    part_size = max(1024 * 1024, int(part_size))
+    total_size = local_file_path.stat().st_size
+    part_index = 0
+
+    with local_file_path.open("rb") as source_file:
+        while True:
+            chunk = source_file.read(part_size)
+            if not chunk:
+                return
+            part_index += 1
+            part_path = local_file_path.with_name(
+                f"{local_file_path.name}.part{part_index:04d}"
+            )
+            with part_path.open("wb") as part_file:
+                part_file.write(chunk)
+            yield part_index, part_path, len(chunk)
+
+
+def upload_oversized_raw_file_in_parts(
+    *,
+    local_file_path: Path,
+    original_name: str,
+    destination_dir: Path,
+) -> dict:
+    """Store a raw file larger than Cloudinary's limit as ordered parts."""
+    parts: list[dict] = []
+
+    try:
+        for part_index, part_path, part_size in split_file_into_parts(local_file_path):
+            uploaded = upload_path_to_cloudinary(
+                local_file_path=part_path,
+                original_name=f"{Path(original_name).name}.part{part_index:04d}",
+                destination_dir=destination_dir,
+                file_type_hint="document",
+                access_mode=CLOUDINARY_DOCUMENTS_ACCESS_MODE,
+            )
+            parts.append(
+                {
+                    "part_index": part_index,
+                    "cloudinary_public_id": uploaded["cloudinary_public_id"],
+                    "byte_size": part_size,
+                }
+            )
+            part_path.unlink()
+    finally:
+        # Never leave split fragments behind, even when an upload fails.
+        for leftover in local_file_path.parent.glob(f"{local_file_path.name}.part*"):
+            try:
+                leftover.unlink()
+            except OSError:  # pragma: no cover
+                pass
+
+    if not parts:
+        raise HTTPException(status_code=502, detail="Could not split the file for cloud upload.")
+
+    return {
+        "file_path": None,
+        "thumbnail_path": None,
+        "original_filename": original_name,
+        "cloudinary_public_id": None,
+        "cloudinary_resource_type": None,
+        "cloudinary_access_mode": None,
+        "is_chunked": True,
+        "parts": parts,
+    }
+
+
+def stream_cloudinary_chunk(public_id: str, resource_type: str = "raw") -> bytes:
+    """Fetch one stored part as bytes (for reassembly)."""
+    delivery_url = build_cloudinary_delivery_url(
+        public_id=public_id,
+        resource_type=resource_type,
+        access_mode=CLOUDINARY_DOCUMENTS_ACCESS_MODE,
+        expires_in_seconds=300,
+    )
+    if not delivery_url:
+        return b""
+
+    import httpx
+
+    response = httpx.get(delivery_url, timeout=CLOUDINARY_CHUNK_DOWNLOAD_TIMEOUT)
+    if response.status_code != 200:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not read a stored file part from cloud storage.",
+        )
+    return response.content
 
 
 def get_cloudinary_access_mode(
@@ -497,6 +593,14 @@ def upload_path_to_cloudinary(
             filename=original_name,
             file_type_hint=file_type_hint,
             content_type=content_type,
+        )
+
+    # Cloudinary caps raw files at 10 MB: store bigger documents as parts.
+    if resource_type == "raw" and local_file_path.stat().st_size > CLOUDINARY_RAW_MAX_FILE_SIZE:
+        return upload_oversized_raw_file_in_parts(
+            local_file_path=local_file_path,
+            original_name=original_name,
+            destination_dir=destination_dir,
         )
 
     if (

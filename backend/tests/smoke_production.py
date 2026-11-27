@@ -7,6 +7,7 @@ failed login (401 expected).
 """
 
 import json
+import re
 import sys
 
 import httpx
@@ -69,14 +70,29 @@ def main():
 
     # 7b. documents are served through signed delivery URLs
     documents = [item for item in resources if item.get("file_type") == "document"]
-    if documents:
-        pdf_id = next((item["id"] for item in documents if str(item.get("file_path", "")).endswith(".pdf")), None)
-        if pdf_id:
-            view = client.get(f"{BASE_URL}/api/resources/{pdf_id}/view", follow_redirects=False)
-            location = view.headers.get("location", "")
-            check("document view -> signed redirect", view.status_code == 302 and ("api.cloudinary.com" in location or "private" in location), f"{view.status_code} {location[:60]}")
-            pdf = client.get(location, follow_redirects=True)
-            check("signed document download works", pdf.status_code == 200 and len(pdf.content) > 0, f"{pdf.status_code} {len(pdf.content)} bytes")
+    pdf_id = next(
+        (item["id"] for item in documents if str(item.get("file_path", "")).endswith(".pdf")),
+        None,
+    )
+    if pdf_id:
+        view = client.get(f"{BASE_URL}/api/resources/{pdf_id}/view", follow_redirects=False)
+        location = view.headers.get("location", "")
+        check("document view -> signed redirect", view.status_code == 302 and ("api.cloudinary.com" in location or "private" in location), f"{view.status_code} {location[:60]}")
+        pdf = client.get(location, follow_redirects=True)
+        check("signed document download works", pdf.status_code == 200 and len(pdf.content) > 0, f"{pdf.status_code} {len(pdf.content)} bytes")
+        ranged = client.get(f"{BASE_URL}/api/resources/{pdf_id}/view", headers={"Range": "bytes=0-99"})
+        check("ranged document request (PDF viewers)", ranged.status_code in (200, 206) and len(ranged.content) > 0, f"{ranged.status_code} {len(ranged.content)} bytes")
+
+    # 7e. oversized documents stored as parts stream correctly
+    chunked = [item for item in documents if item.get("cloudinary_public_id") is None and item.get("file_path") is None]
+    if chunked:
+        head = client.get(f"{BASE_URL}/api/resources/{chunked[0]['id']}/view")
+        check("chunked (oversized) document streams", head.status_code == 200 and int(head.headers.get("content-length", 0)) > 0, f"{head.status_code} {head.headers.get('content-length', '?')} bytes")
+        ranged_chunk = client.get(
+            f"{BASE_URL}/api/resources/{chunked[0]['id']}/view",
+            headers={"Range": "bytes=0-49"},
+        )
+        check("chunked document supports ranges", ranged_chunk.status_code in (200, 206) and len(ranged_chunk.content) == min(50, int(head.headers.get("content-length", 0))), f"{ranged_chunk.status_code}")
 
     # 7c. no resource still points at a local (ephemeral) upload path
     stranded = [item["id"] for item in resources if str(item.get("file_path", "")).startswith("/uploads/")]
@@ -118,6 +134,16 @@ def main():
         deep = "/grade/12" if "front" in site else "/upload/photo"
         r = client.get(f"{site}{deep}")
         check(f"SPA rewrite works ({deep})", r.status_code == 200, str(r.status_code))
+
+        # a bundle built without VITE_API_BASE_URL still points at localhost
+        scripts = re.findall(r'src="(/assets/[^"]+\.js)"', r.text if r.status_code == 200 else "")
+        bad_bundles = []
+        for script in scripts[:3]:
+            bundle = client.get(f"{site}{script}")
+            if "127.0.0.1:8000" in bundle.text:
+                bad_bundles.append(script)
+        check(f"{site} bundles target the production API", not bad_bundles,
+              ", ".join(bad_bundles) or "no localhost API base in bundles")
 
     client.close()
 

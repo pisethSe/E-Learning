@@ -130,6 +130,31 @@ def upload_resource(row: dict, uploads_dir: Path) -> Optional[dict]:
 def verify_delivery(stored: dict, resource: dict) -> tuple[bool, str]:
     import httpx
 
+    # Chunked (oversized) files are verified part by part.
+    if stored.get("is_chunked"):
+        parts = stored.get("parts") or []
+        if not parts:
+            return False, "no parts produced"
+        for part in parts:
+            url = build_cloudinary_delivery_url(
+                public_id=part["cloudinary_public_id"],
+                resource_type="raw",
+                access_mode=CLOUDINARY_DOCUMENTS_ACCESS_MODE,
+                original_name=part["cloudinary_public_id"],
+                expires_in_seconds=300,
+            )
+            if not url:
+                return False, f"part {part['part_index']} has no delivery URL"
+            try:
+                response = httpx.get(url, timeout=120, follow_redirects=True)
+            except Exception as exc:  # pragma: no cover - network hiccup
+                return False, f"part {part['part_index']} unreachable: {exc}"
+            if response.status_code != 200:
+                return False, f"part {part['part_index']} HTTP {response.status_code}"
+            if len(response.content) != part["byte_size"]:
+                return False, f"part {part['part_index']} size mismatch"
+        return True, f"{len(parts)} parts verified"
+
     url = build_cloudinary_delivery_url(
         public_id=stored.get("cloudinary_public_id"),
         resource_type=stored.get("cloudinary_resource_type"),
@@ -232,6 +257,29 @@ def main() -> int:
                         "id": resource_id,
                     },
                 )
+
+                # Oversized files are stored as ordered parts; record them too.
+                if stored.get("is_chunked"):
+                    connection.execute(
+                        text("DELETE FROM resource_chunks WHERE resource_id = :id"),
+                        {"id": resource_id},
+                    )
+                    for part in stored.get("parts", []):
+                        connection.execute(
+                            text(
+                                """
+                                INSERT INTO resource_chunks
+                                    (resource_id, part_index, cloudinary_public_id, byte_size)
+                                VALUES (:id, :part_index, :public_id, :byte_size)
+                                """
+                            ),
+                            {
+                                "id": resource_id,
+                                "part_index": part["part_index"],
+                                "public_id": part["cloudinary_public_id"],
+                                "byte_size": part["byte_size"],
+                            },
+                        )
 
             migrated += 1
             elapsed = time.time() - started
