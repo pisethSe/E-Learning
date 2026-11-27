@@ -80,7 +80,13 @@ def main():
         check("document view -> signed redirect", view.status_code == 302 and ("api.cloudinary.com" in location or "private" in location), f"{view.status_code} {location[:60]}")
         pdf = client.get(location, follow_redirects=True)
         check("signed document download works", pdf.status_code == 200 and len(pdf.content) > 0, f"{pdf.status_code} {len(pdf.content)} bytes")
-        ranged = client.get(f"{BASE_URL}/api/resources/{pdf_id}/view", headers={"Range": "bytes=0-99"})
+        # regular documents redirect to a signed URL (the CDN handles ranges),
+        # so follow the redirect before judging the response.
+        ranged = client.get(
+            f"{BASE_URL}/api/resources/{pdf_id}/view",
+            headers={"Range": "bytes=0-99"},
+            follow_redirects=True,
+        )
         check("ranged document request (PDF viewers)", ranged.status_code in (200, 206) and len(ranged.content) > 0, f"{ranged.status_code} {len(ranged.content)} bytes")
 
     # 7e. oversized documents stored as parts stream correctly
