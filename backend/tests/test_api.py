@@ -10,6 +10,7 @@ import hashlib
 import io
 import os
 import re
+import types
 
 import pytest
 from fastapi.testclient import TestClient
@@ -211,6 +212,74 @@ def test_oversized_file_is_stored_as_parts(admin_client, monkeypatch):
         if created is not None:
             admin_client.delete(f"/api/admin/resources/{created.json()['id']}")
         source.unlink(missing_ok=True)
+
+
+def test_khmer_filenames_download_without_server_error(admin_client, monkeypatch):
+    """Khmer titles must be downloadable: HTTP headers cannot carry raw
+    non-latin-1 characters, which used to return a 500."""
+    monkeypatch.setenv("STORAGE_BACKEND", "cloudinary")
+
+    source = UPLOADS_DIR / "resources" / "pytest-khmer-name.pdf"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    payload = b"%PDF-1.4\nkhmer filename test\n%%EOF\n"
+    source.write_bytes(payload)
+
+    created = None
+    try:
+        with source.open("rb") as handle:
+            created = admin_client.post(
+                "/api/admin/resources/upload",
+                data={
+                    "title": "សីលធម៌ letter សាកល្វាន",
+                    "grade_level": "12",
+                    "subject": "Moral-Civics",
+                    "file_type": "document",
+                    "category": "document",
+                    "is_published": "true",
+                },
+                files={"file": ("សីលធម៌-letter.pdf", handle, "application/pdf")},
+            )
+        assert created.status_code == 200, created.text
+        resource_id = created.json()["id"]
+
+        for path in (f"/api/resources/{resource_id}/view", f"/api/resources/{resource_id}/download"):
+            response = admin_client.get(path, follow_redirects=False)
+            assert response.status_code == 302, f"{path}: {response.status_code} {response.text[:120]}"
+
+        # and the delivered file must actually arrive (Cloudinary names it itself)
+        import httpx
+
+        delivered = httpx.get(
+            admin_client.get(
+                f"/api/resources/{resource_id}/download", follow_redirects=False
+            ).headers["location"],
+            timeout=60,
+            follow_redirects=True,
+        )
+        assert delivered.status_code == 200, f"cloudinary: {delivered.status_code}"
+        assert len(delivered.content) == len(payload)
+
+        assert admin_client.delete(f"/api/admin/resources/{resource_id}").status_code == 200
+        created = None
+    finally:
+        if created is not None:
+            admin_client.delete(f"/api/admin/resources/{created.json()['id']}")
+        source.unlink(missing_ok=True)
+
+    # the encoded header builder must never emit raw non-latin-1 characters
+    from app.routers.resources import content_disposition_header
+
+    header = content_disposition_header(
+        types.SimpleNamespace(
+            file_type="document",
+            original_filename="សីលធម៌ letter.pdf",
+            title="សីលធម៌ letter",
+        ),
+        "attachment",
+    )
+    assert header.startswith("attachment; filename=")
+    assert "filename*=UTF-8''" in header
+    header.encode("latin-1")  # must not raise
 
 
 # ---------------------------------------------------------------------------

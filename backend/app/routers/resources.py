@@ -4,6 +4,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, StreamingResponse
@@ -68,6 +69,23 @@ def get_download_filename(resource: models.Resource) -> str:
     fallback_name = "image" if resource.file_type == "image" else "resource"
     raw_name = resource.original_filename or resource.title or fallback_name
     return "".join("-" if character in '\\/:*?"<>|' else character for character in raw_name).strip() or fallback_name
+
+
+def content_disposition_header(resource: models.Resource, disposition_type: str) -> str:
+    """RFC 6266 header that also carries Khmer filenames.
+
+    HTTP headers are latin-1 only, so a Khmer title has to travel as a UTF-8
+    percent-encoded filename* next to an ASCII fallback. Sending the raw Khmer
+    name makes Starlette raise a UnicodeEncodeError (HTTP 500).
+    """
+    filename = get_download_filename(resource)
+    ascii_fallback = filename.encode("ascii", "replace").decode("ascii").replace('"', "'")
+    ascii_fallback = "".join(
+        character if character.isprintable() else "_" for character in ascii_fallback
+    ).strip() or "download"
+    encoded = quote(filename, safe="")
+
+    return f'{disposition_type}; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded}'
 
 
 def get_local_upload_path(public_path: str | None) -> Path | None:
@@ -140,7 +158,7 @@ def get_cloudinary_raw_pdf_error_response() -> HTMLResponse:
 def get_inline_file_response(resource: models.Resource, file_path: Path) -> FileResponse:
     return FileResponse(
         path=file_path,
-        filename=get_download_filename(resource),
+        headers={"Content-Disposition": content_disposition_header(resource, "inline")},
         content_disposition_type="inline",
     )
 
@@ -309,7 +327,7 @@ def chunked_file_response(
         end_byte = total_size - 1
 
     headers = {
-        "Content-Disposition": f"{disposition_type}; filename=\"{filename}\"",
+        "Content-Disposition": content_disposition_header(resource, disposition_type),
         "Accept-Ranges": "bytes",
         "Content-Type": mimetypes.guess_type(filename)[0] or "application/octet-stream",
         # Skip the GZip middleware for file bodies: PDFs/books are already
@@ -410,8 +428,10 @@ async def download_resource(
     if local_file_path:
         return FileResponse(
             path=local_file_path,
-            filename=get_download_filename(resource),
             media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": content_disposition_header(resource, "attachment")
+            },
         )
 
     cloudinary_url = resolve_cloudinary_delivery_url(resource, attachment=True)
