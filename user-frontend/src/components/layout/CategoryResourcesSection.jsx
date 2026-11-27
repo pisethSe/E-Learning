@@ -141,9 +141,9 @@ function toDisplayResource(resource, language = "km") {
     downloadUrl: resolveResourceDownloadUrl(resource),
     openUrl: resolveResourceUrl(resource),
     thumbnailUrl: resource.thumbnail_path
-      ? resolveFileUrl(resource.thumbnail_path)
+      ? resolveFileUrl(resource.thumbnail_path, { thumbnail: true })
       : resource.file_type === "image"
-        ? resolveFileUrl(resource.file_path)
+        ? resolveFileUrl(resource.file_path, { thumbnail: true })
         : "",
     sortLabel: khmerTitle || category.labelKm,
   };

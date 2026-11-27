@@ -1,3 +1,4 @@
+import concurrent.futures
 import mimetypes
 import os
 import re
@@ -33,6 +34,8 @@ CLOUDINARY_DELIVERY_URL_EXPIRE_SECONDS = 900
 CLOUDINARY_RAW_MAX_FILE_SIZE = 10 * 1024 * 1024
 CLOUDINARY_RAW_PART_SIZE = 9 * 1024 * 1024
 CLOUDINARY_CHUNK_DOWNLOAD_TIMEOUT = 300
+CLOUDINARY_UPLOAD_TIMEOUT = 600
+CLOUDINARY_PART_UPLOAD_WORKERS = 4
 # Documents (PDFs, docs, sheets, slides) are uploaded as private Cloudinary
 # assets: signed URLs are generated per request, so the files are never
 # exposed without a signature. Cloudinary also blocks direct CDN delivery of
@@ -106,39 +109,58 @@ def split_file_into_parts(local_file_path: Path, part_size: int = CLOUDINARY_RAW
 def upload_oversized_raw_file_in_parts(
     *,
     local_file_path: Path,
+    original_dir: Path | None = None,
     original_name: str,
     destination_dir: Path,
 ) -> dict:
-    """Store a raw file larger than Cloudinary's limit as ordered parts."""
-    parts: list[dict] = []
+    """Store a raw file larger than Cloudinary's limit as ordered parts.
+
+    Parts are uploaded in parallel (bounded) so a 90 MB book does not take
+    ten sequential round trips. The split itself reads the file once.
+    """
+    part_paths: list[tuple[int, Path, int]] = list(
+        split_file_into_parts(local_file_path)
+    )
+    if not part_paths:
+        raise HTTPException(status_code=502, detail="Could not split the file for cloud upload.")
+
+    part_results: dict[int, dict] = {}
+
+    def upload_one(part_index: int, part_path: Path, part_size: int) -> dict:
+        uploaded = upload_path_to_cloudinary(
+            local_file_path=part_path,
+            original_name=f"{Path(original_name).name}.part{part_index:04d}",
+            destination_dir=destination_dir,
+            file_type_hint="document",
+            access_mode=CLOUDINARY_DOCUMENTS_ACCESS_MODE,
+        )
+        return {
+            "part_index": part_index,
+            "cloudinary_public_id": uploaded["cloudinary_public_id"],
+            "byte_size": part_size,
+        }
 
     try:
-        for part_index, part_path, part_size in split_file_into_parts(local_file_path):
-            uploaded = upload_path_to_cloudinary(
-                local_file_path=part_path,
-                original_name=f"{Path(original_name).name}.part{part_index:04d}",
-                destination_dir=destination_dir,
-                file_type_hint="document",
-                access_mode=CLOUDINARY_DOCUMENTS_ACCESS_MODE,
-            )
-            parts.append(
-                {
-                    "part_index": part_index,
-                    "cloudinary_public_id": uploaded["cloudinary_public_id"],
-                    "byte_size": part_size,
-                }
-            )
-            part_path.unlink()
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=CLOUDINARY_PART_UPLOAD_WORKERS
+        ) as executor:
+            futures = {
+                executor.submit(upload_one, part_index, part_path, part_size): part_index
+                for part_index, part_path, part_size in part_paths
+            }
+            for future in concurrent.futures.as_completed(futures):
+                result = future.result()
+                part_results[result["part_index"]] = result
     finally:
         # Never leave split fragments behind, even when an upload fails.
-        for leftover in local_file_path.parent.glob(f"{local_file_path.name}.part*"):
+        for _, part_path, _ in part_paths:
             try:
-                leftover.unlink()
+                if part_path.exists():
+                    part_path.unlink()
             except OSError:  # pragma: no cover
                 pass
 
-    if not parts:
-        raise HTTPException(status_code=502, detail="Could not split the file for cloud upload.")
+    parts = [part_results[index] for index in sorted(part_results)]
 
     return {
         "file_path": None,
@@ -624,11 +646,13 @@ def upload_path_to_cloudinary(
             upload_result = cloudinary.uploader.upload_large(
                 str(local_file_path),
                 chunk_size=CLOUDINARY_LARGE_UPLOAD_CHUNK_SIZE,
+                timeout=CLOUDINARY_UPLOAD_TIMEOUT,
                 **upload_options,
             )
         else:
             upload_result = cloudinary.uploader.upload(
                 str(local_file_path),
+                timeout=CLOUDINARY_UPLOAD_TIMEOUT,
                 **upload_options,
             )
     except Exception as exc:

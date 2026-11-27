@@ -84,7 +84,13 @@ def main():
         check("ranged document request (PDF viewers)", ranged.status_code in (200, 206) and len(ranged.content) > 0, f"{ranged.status_code} {len(ranged.content)} bytes")
 
     # 7e. oversized documents stored as parts stream correctly
-    chunked = [item for item in documents if item.get("cloudinary_public_id") is None and item.get("file_path") is None]
+    chunked = [
+        item
+        for item in documents
+        if item.get("cloudinary_public_id") is None
+        and item.get("file_path") is None
+        and not item.get("external_url")
+    ]
     if chunked:
         head = client.get(f"{BASE_URL}/api/resources/{chunked[0]['id']}/view")
         check("chunked (oversized) document streams", head.status_code == 200 and int(head.headers.get("content-length", 0)) > 0, f"{head.status_code} {head.headers.get('content-length', '?')} bytes")
