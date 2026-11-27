@@ -38,6 +38,7 @@ from app.services.file_service import (  # noqa: E402
     CLOUDINARY_DOCUMENTS_ACCESS_MODE,
     RESOURCE_UPLOADS_DIR,
     build_cloudinary_delivery_url,
+    download_cloudinary_original,
     upload_path_to_cloudinary,
 )
 
@@ -92,24 +93,19 @@ def upload_resource(row: dict, uploads_dir: Path) -> Optional[dict]:
     public_path = row.get("file_path")
     cloudinary_public_id = row.get("cloudinary_public_id")
 
-    source: Optional[Path] = None
-    if public_path and public_path.startswith("/uploads/"):
-        candidate = get_local_path(public_path)
-        if candidate and candidate.is_file():
-            source = candidate
-        else:
-            # Local copy is gone (ephemeral disk): re-download the original
-            # from Cloudinary so it can be re-uploaded as a private asset.
-            from app.services.file_service import download_cloudinary_original
+    local_candidate = get_local_path(public_path) if public_path else None
 
-            if cloudinary_public_id:
-                recovered = download_cloudinary_original(
-                    public_id=cloudinary_public_id,
-                    resource_type=row.get("cloudinary_resource_type"),
-                    access_mode=row.get("cloudinary_access_mode") or "upload",
-                )
-                if recovered:
-                    source = recovered
+    source: Optional[Path] = None
+    if local_candidate and local_candidate.is_file():
+        source = local_candidate
+    elif cloudinary_public_id:
+        # No local copy (the API host wiped its disk) but the file still exists
+        # in Cloudinary: re-download it so it can be stored as a private asset.
+        source = download_cloudinary_original(
+            public_id=cloudinary_public_id,
+            resource_type=row.get("cloudinary_resource_type"),
+            access_mode=row.get("cloudinary_access_mode") or "upload",
+        )
 
     if source is None:
         return None
